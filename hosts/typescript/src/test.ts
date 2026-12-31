@@ -32,6 +32,7 @@ import {
   encodeChunkedFrame,
   encodeSystemReply,
   unencodable,
+  unicodeOnly,
 } from "./system/protocol.ts";
 import type { Schedule, ScheduleLog } from "./protocol.ts";
 import type { SchedulerProgress } from "./schedule.ts";
@@ -347,7 +348,24 @@ function preview(value: unknown): string {
   } catch {
     text = String(value);
   }
-  return text.length > MAX_PREVIEW ? text.slice(0, MAX_PREVIEW) + "…" : text;
+  // Half a character can't be sent to tear, so none is kept and the cut doesn't make one.
+  const clean = (text as string & { toWellFormed(): string }).toWellFormed();
+  if (clean.length <= MAX_PREVIEW) return clean;
+  const last = clean.charCodeAt(MAX_PREVIEW - 1);
+  return clean.slice(0, last >= 0xd800 && last <= 0xdbff ? MAX_PREVIEW - 1 : MAX_PREVIEW) + "…";
+}
+
+/**
+ * A failed assertion's value as the failure carries it, serialized once so a toJSON or getter
+ * runs once: its preview when tear can't take it (a bigint, a cycle, half a character).
+ */
+function jsonSafe(value: unknown): unknown {
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? undefined : JSON.parse(unicodeOnly(text));
+  } catch {
+    return preview(value);
+  }
 }
 
 /** A built-in's kind and what it holds where Object.keys can't see it; undefined for any other object. */
@@ -450,8 +468,8 @@ export function expect<T>(actual: T, name: string): { toEqual(expected: T): void
       throw new TestFailure({
         name: assertion,
         message: "expected " + preview(expected) + ", observed " + preview(actual),
-        expected,
-        observed: actual,
+        expected: jsonSafe(expected),
+        observed: jsonSafe(actual),
       });
     },
     toMatch(pattern: DeepPartial<T>): void {
@@ -459,8 +477,8 @@ export function expect<T>(actual: T, name: string): { toEqual(expected: T): void
       throw new TestFailure({
         name: assertion,
         message: "observed " + preview(actual) + " does not match pattern " + preview(pattern),
-        pattern,
-        observed: actual,
+        pattern: jsonSafe(pattern),
+        observed: jsonSafe(actual),
       });
     },
   };
