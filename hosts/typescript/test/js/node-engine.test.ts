@@ -14,7 +14,7 @@ import { effectHost } from "../../src/effect/index.ts";
 import { CLOSING, OPEN } from "../../src/js/ws.ts";
 import type { Message, SystemReply, TearEffectLayers } from "../../src/system/index.ts";
 import { HANDSHAKES, type realHandshakes } from "./fixtures/node/ws-protocols.ts";
-import { SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
+import { SUBCLASS_LOG, WS_SUBCLASS_LOG } from "./fixtures/node/ws-subclass.ts";
 import { NODE, NODE_IMPORTS, T, URLS, json, msg, nodeImports, spawnNodeHost } from "./helpers.ts";
 
 const FIX = join(import.meta.dir, "fixtures", "node");
@@ -423,6 +423,21 @@ describe("a js({ engine: \"node\" }) host process", () => {
     expect(await h.stderr).toBe("");
   });
 
+  test("so is one of the ws package's, and a proxied class or socket still works", async () => {
+    const h = probes();
+    okay(await h.open());
+    for (const { conn } of okay(await h.act({ probe: "ws package subclass" })).out) {
+      const from = { conn, from: "server", to: "solo" };
+      const [sent] = okay(await h.deliver({ ...from, kind: "ws-accept", protocol: null })).out as [Extract<Message, { kind: "ws-message" }>];
+      const [closing] = okay(await h.deliver({ ...from, kind: "ws-message", body: sent.body })).out as [Extract<Message, { kind: "ws-close" }>];
+      okay(await h.deliver({ ...from, kind: "ws-close", code: closing.code, reason: closing.reason }));
+    }
+    expect(json(okay(await h.settle()).result)).toEqual(WS_SUBCLASS_LOG);
+    okay(await h.close());
+    await h.exit();
+    expect(await h.stderr).toBe("");
+  });
+
   // What ws 8.23.4 and Node 22, 24 and 26 do over a real connection.
   test("a Blob goes out in its place, and what follows it waits until it's read, as in ws and Node", async () => {
     const h = probes();
@@ -654,6 +669,7 @@ describe("a js({ engine: \"node\" }) host process", () => {
           connectionMatchesSocket: true,
           complete: true,
           httpVersion: "1.1",
+          socketIsHooked: true,
         },
       ],
       ["srv:onmessage", "string", "hey"],
