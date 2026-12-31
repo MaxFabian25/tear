@@ -3270,7 +3270,7 @@ const SOCKET_KEYS = ["url", "readyState", "bufferedAmount", "protocol", "extensi
 
 interface SocketPrototype {
   readonly proto: object;
-  /** Called for each in-band instance of a subclass. Until the first, the accessors are native, which is much faster for real sockets. */
+  /** Called for each in-band instance of a subclass. Until the first, the accessors only run the native ones, which is much faster for real sockets. */
   readonly routeAccessors: () => void;
 }
 
@@ -3308,21 +3308,42 @@ function socketPrototype(native: object, keys: readonly string[], inBand: (self:
       descriptor.value = Object.defineProperty(method[key]!, "length", { value: value.length });
       Object.defineProperty(proto, key, descriptor);
     } else if (get !== undefined) {
-      Object.defineProperty(proto, key, descriptor);
-      descriptor.get = function (this: object): unknown {
-        const socket = inBand(this);
-        if (socket === undefined) return get.call(this);
-        return replaced(socket) ? get.call(socket) : Reflect.get(socket, key);
-      };
-      descriptor.set &&= function (this: object, value: unknown): void {
-        const socket = inBand(this);
-        if (socket === undefined || replaced(socket)) set!.call(socket ?? this, value);
-        else Reflect.set(socket, key, value);
-      };
+      const accessor = (getter: AnyFn, setter: AnyFn): PropertyDescriptor => ({
+        ...descriptor,
+        get: Object.defineProperty(getter, "name", { value: get.name }),
+        set: set && Object.defineProperty(setter, "name", { value: set.name }),
+      });
+      // In place at once, as an app may wrap it or freeze `proto`: from then on, only `slot` can change.
+      // It's a property of a constant object because a variable is slow on Node, and a flag on Bun.
+      const slot = { get, set };
+      const forward = accessor(
+        function (this: object) {
+          return slot.get.call(this);
+        },
+        function (this: object, value: unknown) {
+          slot.set!.call(this, value);
+        },
+      );
+      const routed = accessor(
+        function (this: object) {
+          const socket = inBand(this);
+          if (socket === undefined) return get.call(this);
+          return replaced(socket) ? get.call(socket) : Reflect.get(socket, key);
+        },
+        function (this: object, value: unknown) {
+          const socket = inBand(this);
+          if (socket === undefined || replaced(socket)) set!.call(socket ?? this, value);
+          else Reflect.set(socket, key, value);
+        },
+      );
+      Object.defineProperty(proto, key, forward);
       routes.push(() => {
+        slot.get = routed.get!;
+        slot.set = routed.set;
+        // Without the forwarder, which is slow on Node once `slot` has changed. Not over what an app or a
+        // spy put there, and a frozen `proto` keeps the forwarder.
         const now = Object.getOwnPropertyDescriptor(proto, key);
-        // Not over what an app or a spy put there.
-        if (now?.get === get && now?.set === set) Object.defineProperty(proto, key, descriptor);
+        if (now?.get === forward.get && now?.set === forward.set) Reflect.defineProperty(proto, key, routed);
       });
     }
   }
@@ -4322,7 +4343,12 @@ export function wrapWs(m: Mod): void {
   const native = (m["WebSocket"] as Mod | undefined)?.["prototype"] as Mod | undefined;
   if (native !== undefined) {
     const keys = Object.getOwnPropertyNames(native).filter((key) => key !== "constructor");
-    const { routeAccessors } = socketPrototype(native, keys, (self) => (self as { [WS_SOCKET]?: WsSocket })[WS_SOCKET], native);
+    const inBand = (self: object) => {
+      const socket = (self as { [WS_SOCKET]?: unknown })[WS_SOCKET];
+      // An app's `Proxy` may answer for any key. `undefined` first: on Node, `instanceof` alone makes a real socket's reads five times slower.
+      return socket !== undefined && socket instanceof WsSocket ? socket : undefined;
+    };
+    const { routeAccessors } = socketPrototype(native, keys, inBand, native);
     const client = (t: NetTarget) =>
       t.wsClient &&
       ((args: unknown[], target: Function | undefined) => {

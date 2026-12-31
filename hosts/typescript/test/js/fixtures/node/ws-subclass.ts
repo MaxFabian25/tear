@@ -1,5 +1,8 @@
 /** Opens an app's own subclass of the global `WebSocket` and logs what the app sees of it. Runs on Node and Bun, with tear and without. */
 export function logSubclass(url: string, log: unknown[]): WebSocket {
+  // An app's wrapper, there before the first subclass socket.
+  const { get, set, ...rest } = Object.getOwnPropertyDescriptor(WebSocket.prototype, "binaryType")!;
+  Object.defineProperty(WebSocket.prototype, "binaryType", { ...rest, get() { return get!.call(this); }, set(type) { set!.call(this, type); } });
   class Sub extends WebSocket {
     sent = 0;
     closed = "the app's"; // tear's socket has a `closed` too
@@ -49,9 +52,12 @@ export const SUBCLASS_LOG = [
 
 /**
  * Opens three sockets of the `ws` package: from an app's own subclass, from a proxied class, and a
- * proxied one. Logs what the app sees of each. Runs on Node and Bun, with tear and without.
+ * proxied one. Logs what the app sees of each. The app has wrapped an accessor first, and then may
+ * freeze the prototype. Runs on Node and Bun, with tear and without.
  */
-export function logWsSubclass(WebSocket: any, url: string, log: unknown[]): any[] {
+export function logWsSubclass(WebSocket: any, url: string, log: unknown[], freeze = false): any[] {
+  const { get, ...rest } = Object.getOwnPropertyDescriptor(WebSocket.prototype, "readyState")!;
+  Object.defineProperty(WebSocket.prototype, "readyState", { ...rest, get(this: unknown) { return get!.call(this); } });
   class Sub extends WebSocket {
     sent = 0;
     inner = "the app's"; // tear's socket has one too
@@ -73,6 +79,7 @@ export function logWsSubclass(WebSocket: any, url: string, log: unknown[]): any[
   (Sub.prototype as any).close = function (code: number, reason: string) {
     close.call(this, code, `${reason}, wrapped`);
   };
+  if (freeze) Object.freeze(WebSocket.prototype);
   const sockets: Record<string, any> = {
     subclass: new (Sub as any)(url),
     "proxied class": new (new Proxy(WebSocket, {}))(url),
