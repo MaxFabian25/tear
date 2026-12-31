@@ -363,8 +363,19 @@ function hiddenContent(value: object): unknown[] | undefined {
     const { detached } = value as { detached?: boolean }; // ES2024. Reading a detached buffer throws.
     return ["ab", detached || Buffer.from(value).toString("latin1")];
   }
-  // Not instanceof, which misses a URL from another realm.
-  if (Object.prototype.toString.call(value) === "[object URL]") return ["url", (value as URL).href];
+  // Not instanceof, which misses these from another realm.
+  const tag = Object.prototype.toString.call(value);
+  if (tag === "[object URL]") return ["url", (value as URL).href];
+  try {
+    if (tag === "[object Headers]" || tag === "[object URLSearchParams]" || tag === "[object FormData]") return [tag, [...(value as Iterable<unknown>)]];
+    // Node tags a File as File, Bun as Blob. The bytes can't be read without waiting.
+    if (tag === "[object Blob]" || tag === "[object File]") {
+      const { size, type, name } = value as File;
+      if (typeof size === "number") return ["blob", size, type, name];
+    }
+  } catch {
+    // A prototype, or an object that only claims the tag: compared by its keys.
+  }
   return undefined;
 }
 
