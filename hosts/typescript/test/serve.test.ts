@@ -495,6 +495,36 @@ describe("serveTestsOn: a test host over its local hosts", () => {
     expect(got[4]!.nowNs).toBe(T0 + 20_000_000n);
   });
 
+  test("a plain service response has one of each framing header, whatever its own headers are", async () => {
+    const app = counter();
+    const t: Test<Record<string, unknown>, undefined, { app: typeof app }> = {
+      kind: "tear-test",
+      id: "framing",
+      services: ["llm"],
+      hosts: { app },
+      choices: () => [],
+    };
+    const own = [
+      { "Content-Length": "999", Connection: "keep-alive", "X-Tag": ["a", "b"] },
+      { "content-length": "999", connection: "keep-alive", "X-Tag": ["a", "b"] },
+      { "X-Tag": ["a", "b"] },
+    ];
+    const parts = own.map((headers) => ({ status: 200, headers, json: { ok: true } }));
+    const got = await run([t], [open(1), ...parts.map((part, i) => act(2 + i, { llm: { call: "llm#1", part } })), close(9)]);
+    for (const { commands } of got.slice(1, 4)) {
+      const { text } = (commands as unknown as { serviceReply: { part: { text: string } } }[])[0]!.serviceReply.part;
+      const [head, body] = text.split("\r\n\r\n");
+      expect(head!.toLowerCase().split("\r\n").slice(1).sort()).toEqual([
+        "connection: close",
+        "content-length: 11",
+        "content-type: application/json",
+        "x-tag: a",
+        "x-tag: b",
+      ]);
+      expect(body).toBe('{"ok":true}');
+    }
+  });
+
   test("a local act can't send to a host after replying to a service", async () => {
     const app = counter();
     const t: Test<number, undefined, { app: typeof app }> = {
