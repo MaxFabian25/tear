@@ -96,17 +96,30 @@ function isPeerHangupError(err: Error): boolean {
  */
 function flushSocketEnd(socket: Socket, timeoutMs = SOCKET_FLUSH_TIMEOUT_MS): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    if (socket.destroyed || socket.writableEnded) {
-      resolve();
-      return;
-    }
     let settled = false;
     let timedOut = false;
+    let reportedError: Error | undefined;
     let timer: ReturnType<typeof raw.setTimeout> | undefined;
     const onTrailingError = (err: Error) => {
-      if (timedOut || isPeerHangupError(err)) return;
+      if (timedOut || isPeerHangupError(err) || err === reportedError) return;
       throw err;
     };
+    const attachTrailingError = () => {
+      socket.on("error", onTrailingError);
+      socket.once("close", () => socket.off("error", onTrailingError));
+    };
+    const nonHangupError = (err: Error | null | undefined): Error | undefined => {
+      if (err == null || isPeerHangupError(err)) return undefined;
+      return err;
+    };
+    if (socket.destroyed || socket.writableEnded) {
+      const err = nonHangupError(socket.errored);
+      reportedError = err;
+      attachTrailingError();
+      if (err !== undefined) reject(err);
+      else resolve();
+      return;
+    }
     const finish = (err?: Error, closed = false) => {
       if (settled) return;
       settled = true;
@@ -114,11 +127,12 @@ function flushSocketEnd(socket: Socket, timeoutMs = SOCKET_FLUSH_TIMEOUT_MS): Pr
         raw.clearTimeout(timer);
         timer = undefined;
       }
-      if (!closed && !socket.destroyed) {
-        // Absorb only expected peer hang-ups (or errors after our own timeout destroy) during
-        // teardown; let any other unexpected socket error surface rather than swallowing it.
-        socket.on("error", onTrailingError);
-        socket.once("close", () => socket.off("error", onTrailingError));
+      reportedError = err;
+      if (!closed) {
+        // Absorb only expected peer hang-ups (or errors after our own timeout destroy, or an
+        // error already rejected through `done()`) until `close` is actually emitted; let any
+        // other unexpected socket error surface rather than swallowing it.
+        attachTrailingError();
       }
       socket.off("error", onError);
       socket.off("close", onClose);
@@ -126,11 +140,10 @@ function flushSocketEnd(socket: Socket, timeoutMs = SOCKET_FLUSH_TIMEOUT_MS): Pr
       else resolve();
     };
     const onError = (err: Error) => {
-      if (isPeerHangupError(err)) finish();
-      else finish(err);
+      finish(nonHangupError(err));
     };
     const onClose = () => {
-      finish(undefined, true);
+      finish(nonHangupError(socket.errored), true);
     };
     timer = raw.setTimeout(() => {
       timedOut = true;
@@ -139,8 +152,32 @@ function flushSocketEnd(socket: Socket, timeoutMs = SOCKET_FLUSH_TIMEOUT_MS): Pr
     }, timeoutMs);
     socket.once("error", onError);
     socket.once("close", onClose);
-    socket.end(() => finish());
+    socket.end((err?: Error | null) => {
+      finish(nonHangupError(err) ?? nonHangupError(socket.errored));
+    });
   });
+}
+
+/**
+ * Makes a channel flush/close idempotent: the first call runs `start` and observes its result
+ * (including any rejection); later calls wait for the same flush to settle and resolve without
+ * re-entering `flushSocketEnd`, attaching duplicate listeners, or re-rejecting an error that
+ * has already been reported.
+ */
+function memoizeFlush(start: () => Promise<void>): () => Promise<void> {
+  let first: Promise<void> | undefined;
+  let settled: Promise<void> | undefined;
+  return () => {
+    if (first === undefined) {
+      first = start();
+      return first;
+    }
+    settled ??= first.then(
+      () => {},
+      () => {},
+    );
+    return settled;
+  };
 }
 
 /** Internal dial helper that also exposes a bounded async flush for `serveChannel`. */
@@ -169,6 +206,10 @@ async function dialInternal(
   if (token) hello["token"] = token;
   socket.write(JSON.stringify(hello) + "\n");
   const rl = createInterface({ input: socket, crlfDelay: Infinity });
+  const flushClose = memoizeFlush(() => {
+    rl.close();
+    return flushSocketEnd(socket);
+  });
   return {
     lines: rl,
     write: (frame) => {
@@ -178,10 +219,7 @@ async function dialInternal(
       rl.close();
       socket.end();
     },
-    flushClose: () => {
-      rl.close();
-      return flushSocketEnd(socket);
-    },
+    flushClose,
   };
 }
 
@@ -302,14 +340,18 @@ export async function openChannel(): Promise<Channel> {
     const socket = createConnection({ host, port, allowHalfOpen: true });
     const releaseKeepAlive = () => {};
     const queue: string[] = [];
-    let waiter: ((r: IteratorResult<string>) => void) | undefined;
+    let waiter:
+      | { resolve: (r: IteratorResult<string>) => void; reject: (err: Error) => void }
+      | undefined;
     let ended = false;
+    let socketError: Error | undefined;
+    let errorReported = false;
     let buf = "";
     const pushLine = (line: string) => {
       if (waiter !== undefined) {
         const w = waiter;
         waiter = undefined;
-        w({ value: line, done: false });
+        w.resolve({ value: line, done: false });
       } else {
         queue.push(line);
       }
@@ -326,11 +368,33 @@ export async function openChannel(): Promise<Channel> {
       if (waiter !== undefined) {
         const w = waiter;
         waiter = undefined;
-        w({ value: undefined, done: true });
+        w.resolve({ value: undefined, done: true });
+      }
+    };
+    const fail = (err: Error) => {
+      if (socketError !== undefined) return;
+      socketError = err;
+      ended = true;
+      releaseKeepAlive();
+      // Discard any unterminated fragment rather than emitting a truncated line on error.
+      buf = "";
+      if (waiter !== undefined) {
+        const w = waiter;
+        waiter = undefined;
+        errorReported = true;
+        w.reject(err);
+      }
+    };
+    const onSocketError = (err: Error) => {
+      if (isPeerHangupError(err)) {
+        finish();
+      } else {
+        fail(err);
       }
     };
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
+      if (ended) return;
       buf += chunk;
       let nl: number;
       while ((nl = buf.indexOf("\n")) >= 0) {
@@ -343,21 +407,31 @@ export async function openChannel(): Promise<Channel> {
     socket.once("end", finish);
     socket.once("close", finish);
     await new Promise<void>((resolve, reject) => {
-      socket.once("connect", () => {
+      const onConnectError = (err: Error) => {
+        socket.off("connect", onConnect);
+        reject(err);
+      };
+      const onConnect = () => {
+        socket.off("error", onConnectError);
+        socket.on("error", onSocketError);
         socket.setNoDelay(true);
         resolve();
-      });
-      socket.once("error", reject);
+      };
+      socket.once("connect", onConnect);
+      socket.once("error", onConnectError);
     });
-    socket.once("error", finish);
     lines = {
       [Symbol.asyncIterator]() {
         return {
           next(): Promise<IteratorResult<string>> {
             if (queue.length > 0) return Promise.resolve({ value: queue.shift()!, done: false });
+            if (socketError !== undefined && !errorReported) {
+              errorReported = true;
+              return Promise.reject(socketError);
+            }
             if (ended) return Promise.resolve({ value: undefined, done: true });
-            return new Promise((resolve) => {
-              waiter = resolve;
+            return new Promise((resolve, reject) => {
+              waiter = { resolve, reject };
             });
           },
         };
@@ -366,10 +440,19 @@ export async function openChannel(): Promise<Channel> {
     write = (frame) => {
       socket.write(frame);
     };
-    done = () => {
+    done = memoizeFlush(() => {
+      if (socketError !== undefined) {
+        if (!socket.destroyed) socket.destroy();
+        if (!errorReported) {
+          errorReported = true;
+          return Promise.reject(socketError);
+        }
+        return Promise.resolve();
+      }
+      socket.off("error", onSocketError);
       finish();
       return flushSocketEnd(socket);
-    };
+    });
     preemptClose = true;
     preemptDelayMs = DEFAULT_CHANNEL_PREEMPT_DELAY_MS;
   } else if (socketPath) {
